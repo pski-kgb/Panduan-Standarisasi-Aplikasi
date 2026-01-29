@@ -1,0 +1,309 @@
+Tujuan:
+Memastikan bahwa autentikasi pengguna dilakukan dengan mekanisme yang kuat untuk mencegah akses tidak sah ke dalam sistem.
+
+Contoh Penerapan:
+<?php
+/**
+ * Sistem Autentikasi Pengguna yang Kuat
+ * Menggunakan session, password_verify, dan rate limiting
+ */
+
+session_start();
+require_once 'config/database.php';
+require_once 'security/PasswordValidator.php';
+
+class StrongAuthentication {
+    private $db;
+    private $maxAttempts = 5;
+    private $lockoutTime = 300; // 5 menit dalam detik
+    
+    public function __construct($db) {
+        $this->db = $db;
+    }
+    
+    /**
+     * Proses login dengan multi-layer security
+     */
+    public function login($username, $password) {
+        // Validasi input
+        if (empty($username) || empty($password)) {
+            return [
+                'success' => false,
+                'message' => 'Username dan password harus diisi'
+            ];
+        }
+        
+        // Sanitasi input
+        $username = trim($username);
+        $username = filter_var($username, FILTER_SANITIZE_STRING);
+        
+        // Cek rate limiting
+        if ($this->isAccountLocked($username)) {
+            return [
+                'success' => false,
+                'message' => 'Akun terkunci. Silakan coba lagi dalam beberapa menit.'
+            ];
+        }
+        
+        // Cari user di database
+        $stmt = $this->db->prepare("
+            SELECT id, username, email, password_hash, is_active, failed_attempts, locked_until
+            FROM users 
+            WHERE username = :username OR email = :username
+        ");
+        $stmt->execute(['username' => $username]);
+        $user = $stmt->fetch(PDO::FETCH_ASSOC);
+        
+        if (!$user) {
+            // Cek apakah perlu lock account
+            $this->logFailedAttempt($username);
+            return [
+                'success' => false,
+                'message' => 'Username atau password salah'
+            ];
+        }
+        
+        // Cek status akun aktif
+        if ($user['is_active'] != 1) {
+            return [
+                'success' => false,
+                'message' => 'Akun tidak aktif. Hubungi administrator.'
+            ];
+        }
+        
+        // Verifikasi password menggunakan password_verify
+        if (!password_verify($password, $user['password_hash'])) {
+            $this->logFailedAttempt($user['username']);
+            return [
+                'success' => false,
+                'message' => 'Username atau password salah'
+            ];
+        }
+        
+        // Cek apakah perlu rehash password (password_hash algorithm update)
+        if (password_needs_rehash($user['password_hash'], PASSWORD_DEFAULT)) {
+            $newHash = password_hash($password, PASSWORD_DEFAULT);
+            $updateStmt = $this->db->prepare("
+                UPDATE users SET password_hash = :hash WHERE id = :id
+            ");
+            $updateStmt->execute([
+                'hash' => $newHash,
+                'id' => $user['id']
+            ]);
+        }
+        
+        // Reset failed attempts
+        $this->resetFailedAttempts($user['id']);
+        
+        // Set session yang aman
+        $this->createSecureSession($user);
+        
+        // Log aktivitas login
+        $this->logActivity($user['id'], 'LOGIN_SUCCESS');
+        
+        return [
+            'success' => true,
+            'message' => 'Login berhasil',
+            'user' => [
+                'id' => $user['id'],
+                'username' => $user['username'],
+                'email' => $user['email']
+            ]
+        ];
+    }
+    
+    /**
+     * Membuat session yang aman
+     */
+    private function createSecureSession($user) {
+        // Regenerate session ID untuk mencegah session fixation
+        session_regenerate_id(true);
+        
+        // Set session variables
+        $_SESSION['user_id'] = $user['id'];
+        $_SESSION['username'] = $user['username'];
+        $_SESSION['email'] = $user['email'];
+        $_SESSION['login_time'] = time();
+        $_SESSION['ip_address'] = $_SERVER['REMOTE_ADDR'] ?? '';
+        $_SESSION['user_agent'] = $_SERVER['HTTP_USER_AGENT'] ?? '';
+        
+        // Set session cookie parameters yang aman
+        session_set_cookie_params([
+            'lifetime' => 3600, // 1 jam
+            'path' => '/',
+            'domain' => $_SERVER['HTTP_HOST'] ?? '',
+            'secure' => true, // Hanya HTTPS
+            'httponly' => true, // Tidak bisa diakses JavaScript
+            'samesite' => 'Strict' // Proteksi CSRF
+        ]);
+    }
+    
+    /**
+     * Cek apakah akun terkunci karena terlalu banyak percobaan gagal
+     */
+    private function isAccountLocked($username) {
+        $stmt = $this->db->prepare("
+            SELECT failed_attempts, locked_until 
+            FROM users 
+            WHERE username = :username OR email = :username
+        ");
+        $stmt->execute(['username' => $username]);
+        $user = $stmt->fetch(PDO::FETCH_ASSOC);
+        
+        if (!$user) return false;
+        
+        $lockedUntil = $user['locked_until'] ? strtotime($user['locked_until']) : 0;
+        $currentTime = time();
+        
+        if ($lockedUntil > $currentTime) {
+            return true;
+        }
+        
+        if ($user['failed_attempts'] >= $this->maxAttempts) {
+            $this->lockAccount($username);
+            return true;
+        }
+        
+        return false;
+    }
+    
+    /**
+     * Log percobaan login gagal
+     */
+    private function logFailedAttempt($username) {
+        $stmt = $this->db->prepare("
+            UPDATE users 
+            SET failed_attempts = failed_attempts + 1,
+                locked_until = CASE 
+                    WHEN failed_attempts + 1 >= :max_attempts 
+                    THEN DATE_ADD(NOW(), INTERVAL :lockout_time SECOND)
+                    ELSE locked_until
+                END
+            WHERE username = :username OR email = :username
+        ");
+        $stmt->execute([
+            'username' => $username,
+            'max_attempts' => $this->maxAttempts,
+            'lockout_time' => $this->lockoutTime
+        ]);
+    }
+    
+    /**
+     * Reset percobaan gagal setelah login berhasil
+     */
+    private function resetFailedAttempts($userId) {
+        $stmt = $this->db->prepare("
+            UPDATE users 
+            SET failed_attempts = 0, 
+                locked_until = NULL 
+            WHERE id = :id
+        ");
+        $stmt->execute(['id' => $userId]);
+    }
+    
+    /**
+     * Lock akun secara manual
+     */
+    private function lockAccount($username) {
+        $stmt = $this->db->prepare("
+            UPDATE users 
+            SET locked_until = DATE_ADD(NOW(), INTERVAL :lockout_time SECOND)
+            WHERE username = :username OR email = :username
+        ");
+        $stmt->execute([
+            'username' => $username,
+            'lockout_time' => $this->lockoutTime
+        ]);
+    }
+    
+    /**
+     * Log aktivitas user
+     */
+    private function logActivity($userId, $activityType) {
+        $stmt = $this->db->prepare("
+            INSERT INTO user_activity_log (user_id, activity_type, ip_address, user_agent, created_at)
+            VALUES (:user_id, :activity_type, :ip_address, :user_agent, NOW())
+        ");
+        $stmt->execute([
+            'user_id' => $userId,
+            'activity_type' => $activityType,
+            'ip_address' => $_SERVER['REMOTE_ADDR'] ?? '',
+            'user_agent' => $_SERVER['HTTP_USER_AGENT'] ?? ''
+        ]);
+    }
+    
+    /**
+     * Logout user
+     */
+    public function logout() {
+        if (isset($_SESSION['user_id'])) {
+            $this->logActivity($_SESSION['user_id'], 'LOGOUT');
+        }
+        
+        // Hapus semua session data
+        $_SESSION = [];
+        
+        // Hapus session cookie
+        if (isset($_COOKIE[session_name()])) {
+            setcookie(session_name(), '', time() - 3600, '/');
+        }
+        
+        // Destroy session
+        session_destroy();
+        
+        return true;
+    }
+    
+    /**
+     * Cek apakah user sudah login
+     */
+    public function isLoggedIn() {
+        if (!isset($_SESSION['user_id']) || !isset($_SESSION['login_time'])) {
+            return false;
+        }
+        
+        // Cek session timeout (1 jam)
+        if (time() - $_SESSION['login_time'] > 3600) {
+            $this->logout();
+            return false;
+        }
+        
+        // Cek session hijacking (IP dan User Agent)
+        if (isset($_SESSION['ip_address']) && $_SESSION['ip_address'] !== ($_SERVER['REMOTE_ADDR'] ?? '')) {
+            $this->logout();
+            return false;
+        }
+        
+        return true;
+    }
+}
+
+// Contoh penggunaan
+try {
+    $auth = new StrongAuthentication($pdo);
+    
+    if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+        $username = $_POST['username'] ?? '';
+        $password = $_POST['password'] ?? '';
+        
+        $result = $auth->login($username, $password);
+        
+        header('Content-Type: application/json');
+        echo json_encode($result);
+        
+        if ($result['success']) {
+            // Redirect ke dashboard
+            header('Location: dashboard.php');
+            exit;
+        }
+    }
+    
+} catch (PDOException $e) {
+    error_log("Authentication Error: " . $e->getMessage());
+    http_response_code(500);
+    echo json_encode([
+        'success' => false,
+        'message' => 'Terjadi kesalahan sistem. Silakan coba lagi.'
+    ]);
+}
+?>
